@@ -20,6 +20,10 @@
 #include "jhash.h"
 #include "minivtun.h"
 
+#ifndef ERESTART
+#define ERESTART EINTR
+#endif
+
 static __u32 hash_initval = 0;
 
 static void *vt_route_lookup(short af, const void *a)

@@ -18,6 +18,10 @@
 
 #include "minivtun.h"
 
+#ifndef ERESTART
+#define ERESTART EINTR
+#endif
+
 static bool rewind_dynamic_link_metric = false;
 
 static void handle_link_up(void)

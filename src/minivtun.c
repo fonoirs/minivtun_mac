@@ -343,7 +343,15 @@ int main(int argc, char *argv[])
 	if (config.ifname[0] == '\0')
 		strcpy(config.ifname, "mv%d");
 	if ((state.tunfd = tun_alloc(config.ifname, config.tap_mode)) < 0) {
-		fprintf(stderr, "*** open_tun() failed: %s.\n", strerror(errno));
+		int rc = -state.tunfd;
+		fprintf(stderr, "*** open_tun() failed: %s.\n", strerror(rc));
+#ifdef __APPLE__
+		if (rc == EPERM) {
+			fprintf(stderr, "*** On macOS, creating a utun interface may require running minivtun with elevated privileges.\n");
+		} else if (rc == EOPNOTSUPP && config.tap_mode) {
+			fprintf(stderr, "*** TAP mode is not supported by the macOS utun backend.\n");
+		}
+#endif
 		exit(1);
 	}
 
@@ -448,4 +456,3 @@ int main(int argc, char *argv[])
 
 	return 0;
 }
-

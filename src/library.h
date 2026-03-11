@@ -40,7 +40,11 @@ typedef char bool;
 
 /* Dummy types for ethernet mode */
 struct mac_addr { __u8 addr[6]; };
+#ifdef AF_PACKET
 #define AF_MACADDR AF_PACKET
+#else
+#define AF_MACADDR 0xdead
+#endif
 
 /* =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -235,4 +239,3 @@ static inline void hexdump(void *d, size_t len)
 void do_daemonize(void);
 
 #endif /* __LIBRARY_H */
-

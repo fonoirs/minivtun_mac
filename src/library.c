@@ -15,7 +15,15 @@
 #include <sys/ioctl.h>
 #include <openssl/evp.h>
 #include <openssl/md5.h>
+#include <openssl/provider.h>
 #include <net/route.h>
+
+#ifdef __APPLE__
+#include <sys/kern_control.h>
+#include <sys/sys_domain.h>
+#include <net/if.h>
+#include <net/if_utun.h>
+#endif
 
 #include "library.h"
 
@@ -28,10 +36,27 @@ struct name_cipher_pair cipher_pairs[] = {
 	{ NULL, NULL, },
 };
 
+static void init_crypto_providers(void)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	static int initialized = 0;
+
+	if (initialized)
+		return;
+	initialized = 1;
+
+	/* OpenSSL 3 keeps RC4/DES family ciphers in the legacy provider. */
+	(void)OSSL_PROVIDER_load(NULL, "default");
+	(void)OSSL_PROVIDER_load(NULL, "legacy");
+#endif
+}
+
 const void *get_crypto_type(const char *name)
 {
 	const EVP_CIPHER *cipher = NULL;
 	int i;
+
+	init_crypto_providers();
 
 	for (i = 0; cipher_pairs[i].name; i++) {
 		if (strcasecmp(cipher_pairs[i].name, name) == 0) {
@@ -224,6 +249,57 @@ int tun_alloc(char *dev, bool tap_mode)
 {
 	int fd = -1, err;
 #if defined(__APPLE__) || defined(__FreeBSD__)
+#ifdef __APPLE__
+	struct ctl_info ctl_info;
+	struct sockaddr_ctl sc;
+	socklen_t dev_len = IFNAMSIZ;
+	int unit;
+
+	if (tap_mode)
+		return -EOPNOTSUPP;
+
+	memset(&ctl_info, 0, sizeof(ctl_info));
+	strncpy(ctl_info.ctl_name, UTUN_CONTROL_NAME, sizeof(ctl_info.ctl_name) - 1);
+	fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+	if (fd < 0)
+		return -errno;
+	if (ioctl(fd, CTLIOCGINFO, &ctl_info) < 0) {
+		err = errno;
+		close(fd);
+		return -err;
+	}
+	close(fd);
+
+	for (unit = 1; unit < 256; unit++) {
+		fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+		if (fd < 0)
+			return -errno;
+
+		memset(&sc, 0, sizeof(sc));
+		sc.sc_len = sizeof(sc);
+		sc.sc_family = AF_SYSTEM;
+		sc.ss_sysaddr = AF_SYS_CONTROL;
+		sc.sc_id = ctl_info.ctl_id;
+		sc.sc_unit = unit;
+		if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) == 0)
+			break;
+
+		err = errno;
+		close(fd);
+		fd = -1;
+		if (err != EBUSY)
+			return -err;
+	}
+	if (fd < 0)
+		return -EBUSY;
+
+	memset(dev, 0, IFNAMSIZ);
+	if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, dev, &dev_len) < 0) {
+		err = errno;
+		close(fd);
+		return -err;
+	}
+#else
 	int b_enable = 1, i;
 
 	for (i = 0; i < 8; i++) {
@@ -240,6 +316,7 @@ int tun_alloc(char *dev, bool tap_mode)
 		close(fd);
 		return err;
 	}
+#endif
 #else
 	struct ifreq ifr;
 
@@ -329,6 +406,9 @@ static int __set_ip_using(int sockfd, const char *name, int c,
 
 static int __get_ifindex(const char *ifname)
 {
+#ifdef __APPLE__
+	return (int)if_nametoindex(ifname);
+#else
 	struct ifreq ifr;
 	int sockfd;
 
@@ -342,11 +422,42 @@ static int __get_ifindex(const char *ifname)
 	}
 	close(sockfd);
 	return ifr.ifr_ifindex;
+#endif
 }
 
 void ip_addr_add_ipv4(const char *ifname, struct in_addr *local,
 		struct in_addr *peer, int prefix)
 {
+#ifdef __APPLE__
+	char s_local[INET_ADDRSTRLEN], s_peer[INET_ADDRSTRLEN], cmd[256];
+
+	if (!is_valid_unicast_in(local))
+		return;
+
+	inet_ntop(AF_INET, local, s_local, sizeof(s_local));
+
+	if (is_valid_unicast_in(peer)) {
+		inet_ntop(AF_INET, peer, s_peer, sizeof(s_peer));
+		snprintf(cmd, sizeof(cmd), "ifconfig %s inet %s %s up", ifname, s_local, s_peer);
+		(void)system(cmd);
+	} else if (prefix > 0) {
+		struct in_addr mask;
+		struct in_addr network;
+		char s_mask[INET_ADDRSTRLEN];
+		char s_network[INET_ADDRSTRLEN];
+
+		mask.s_addr = htonl(~((1U << (32 - prefix)) - 1));
+		network.s_addr = local->s_addr & mask.s_addr;
+		inet_ntop(AF_INET, &mask, s_mask, sizeof(s_mask));
+		inet_ntop(AF_INET, &network, s_network, sizeof(s_network));
+		snprintf(cmd, sizeof(cmd), "ifconfig %s inet %s %s netmask %s up",
+				ifname, s_local, s_local, s_mask);
+		(void)system(cmd);
+		snprintf(cmd, sizeof(cmd), "route -n add -net %s/%d -interface %s >/dev/null 2>&1",
+				s_network, prefix, ifname);
+		(void)system(cmd);
+	}
+#else
 	int sockfd;
 
 	if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
@@ -360,9 +471,10 @@ void ip_addr_add_ipv4(const char *ifname, struct in_addr *local,
 		mask.s_addr = htonl(~((1 << (32 - prefix)) - 1));
 		__set_ip_using(sockfd, ifname, SIOCSIFADDR, local);
 		__set_ip_using(sockfd, ifname, SIOCSIFNETMASK, &mask);
-		__set_flag(sockfd, ifname, IFF_UP | IFF_RUNNING); /* same as ifconfig */
+			__set_flag(sockfd, ifname, IFF_UP | IFF_RUNNING); /* same as ifconfig */
 	}
 	close(sockfd);
+#endif
 }
 
 void ip_addr_add_ipv6(const char *ifname, struct in6_addr *local, int prefix)
@@ -410,6 +522,10 @@ void ip_link_set_mtu(const char *ifname, unsigned mtu)
 
 void ip_link_set_txqueue_len(const char *ifname, unsigned qlen)
 {
+#ifdef __APPLE__
+	(void)ifname;
+	(void)qlen;
+#else
 	struct ifreq ifr;
 	int sockfd;
 
@@ -420,6 +536,7 @@ void ip_link_set_txqueue_len(const char *ifname, unsigned qlen)
 	if (ioctl(sockfd, SIOCSIFTXQLEN, &ifr) < 0)
 		fprintf(stderr, "*** SIOCSIFTXQLEN: %s\n", strerror(errno));
 	close(sockfd);
+#endif
 }
 
 void ip_link_set_updown(const char *ifname, bool up)
@@ -547,4 +664,3 @@ void do_daemonize(void)
 	/* OK, set up the grandchild process */
 	chdir("/tmp");
 }
-
